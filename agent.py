@@ -55,13 +55,22 @@ def agente_react_con_memoria(pregunta: str) -> str:
             
             prompt_final = f"""Basándote en el historial de la conversación y exclusivamente en el siguiente contexto local, responde a la pregunta de forma natural y sintética.
 
-Contexto Local:
-{contexto}
+                            Contexto Local:
+                            {contexto}
 
-Pregunta actual: {pregunta}
-Respuesta:"""
+                            Pregunta actual: {pregunta}
+                            Respuesta:"""
 
-            mensajes_fase2 = [{"role": "system", "content": "Eres un asistente preciso y directo. Responde usando el contexto provisto."}]
+            mensajes_fase2 = [{
+                "role": "system",
+                "content": (
+                    "Eres un asistente preciso y directo. El contexto local separa "
+                    "cada artículo por título y fuente, con una ficha breve y el "
+                    "contenido organizado por secciones. Usa la ficha como orientación "
+                    "y consulta las secciones para los detalles; no inventes datos que "
+                    "no estén en el contexto."
+                ),
+            }]
             mensajes_fase2.extend(historial_chat)
             mensajes_fase2.append({"role": "user", "content": prompt_final})
 
