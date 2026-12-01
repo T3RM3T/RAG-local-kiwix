@@ -17,4 +17,4 @@ openai.api_key = "offline_token"
 MODEL_NAME = "qwen-local"
 KIWIX_BASE_URL = os.environ.get("KIWIX_BASE_URL", "http://localhost:8080")
 KIWIX_BOOK_NAME = os.environ.get("KIWIX_BOOK_NAME", "wikipedia")
-MAX_HISTORIAL = 6  # Equivalente a 3 turnos completos (usuario + asistente)
+MAX_HISTORIAL = 10  # Equivalente a 5 turnos completos (usuario + asistente)

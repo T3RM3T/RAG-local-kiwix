@@ -1,0 +1,6 @@
+# Dependencias de ejecucion
+openai==0.28.0
+requests==2.34.2
+
+# Dependencia de compilacion
+Nuitka==4.3.5

@@ -11,6 +11,17 @@ from kiwix_client import ejecutar_recuperacion_kiwix, sanitizar_busqueda
 # Historial de conversación global
 historial_chat = []
 
+PATRON_ACCION = re.compile(
+    r"^[ \t]*ACCI(?:O\u0301|[OÓ])N[ \t]*:[ \t]*BUSCAR[ \t]*"
+    r"\[[ \t]*(?P<termino>[^\]\r\n]+?)[ \t]*\][ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+PATRON_RESPUESTA = re.compile(
+    r"^[ \t]*RESPUESTA[ \t]*:[ \t]*(?P<respuesta>[\s\S]*)\Z",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
 def agente_react_con_memoria(pregunta: str) -> str:
     global historial_chat
     
@@ -37,18 +48,17 @@ def agente_react_con_memoria(pregunta: str) -> str:
             model=MODEL_NAME,
             messages=mensajes_fase1,
             temperature=0.0,
-            max_tokens=100
         )
         
         salida_pensamiento = res_paso1.choices[0].message["content"].strip()
 
-        match_accion = re.search(r"ACCION:\s*BUSCAR\s*\[(.*?)\]", salida_pensamiento, re.IGNORECASE)
-        match_respuesta = re.search(r"RESPUESTA:\s*(.*)", salida_pensamiento, re.DOTALL | re.IGNORECASE)
+        match_accion = PATRON_ACCION.search(salida_pensamiento)
+        match_respuesta = PATRON_RESPUESTA.search(salida_pensamiento)
 
         respuesta_final = ""
 
         if match_accion:
-            termino_crudo = match_accion.group(1).strip()
+            termino_crudo = match_accion.group("termino").strip()
             termino_opt = sanitizar_busqueda(termino_crudo)
             
             contexto = ejecutar_recuperacion_kiwix(termino_opt)
@@ -77,14 +87,13 @@ def agente_react_con_memoria(pregunta: str) -> str:
             res_paso2 = openai.ChatCompletion.create(
                 model=MODEL_NAME,
                 messages=mensajes_fase2,
-                temperature=0.1,
-                max_tokens=180
+                temperature=0.0,
             )
             
             respuesta_final = res_paso2.choices[0].message["content"].strip()
             
         elif match_respuesta:
-            respuesta_final = match_respuesta.group(1).strip()
+            respuesta_final = match_respuesta.group("respuesta").strip()
         else:
             respuesta_final = salida_pensamiento
 

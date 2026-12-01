@@ -16,10 +16,10 @@ from config import LLAMA_PORT, MODEL_NAME
 # --- EXTRAEMOS LA RUTA BASE DEL SCRIPT PARA CONFIGURACIONES RELATIVAS ---
 
 def obtener_ruta_base() -> str:
-    if getattr(sys, 'frozen', False) or "__compiled__" in globals():
-        # sys.argv[0] siempre contiene la ruta exacta del .exe que el usuario ejecutó
+    if "__compiled__" in globals():
         return os.path.dirname(os.path.abspath(sys.argv[0]))
-    
+    if getattr(sys, 'frozen', False):
+        return os.path.dirname(os.path.abspath(sys.executable))
     return os.path.dirname(os.path.abspath(__file__))
 
 # --- CONFIGURACIÓN FIJA POR DEFECTO ---
@@ -30,7 +30,6 @@ DEFAULT_ZIM = os.path.join(BASE_DIR, "datos", "wikipedia.zim")
 DEFAULT_MODEL = os.path.join(BASE_DIR, "modelos", "qwen.gguf")
 
 procesos_activos = []
-
 
 def limpiar_procesos():
     """Cierra los servidores en segundo plano al salir para liberar la RAM en Windows 8."""
@@ -154,7 +153,7 @@ if __name__ == "__main__":
 
     os.system("cls" if os.name == "nt" else "clear")
     print("==========================================================")
-    print("   ASISTENTE LOCAL LISTO | Escribe 'salir' para cerrar    ")
+    print("   ASISTENTE LOCAL | Escribe 'salir' para cerrar    ")
     print("==========================================================\n")
 
     while True:
