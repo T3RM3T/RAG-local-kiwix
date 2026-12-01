@@ -281,7 +281,7 @@ def _empaquetar(bloques: list, limite: int) -> str:
             break
         salida.append(t)
         usado += len(t) + 2
-    while salida and _nivel(salida[-1][0][0]):
+    while salida and re.match(r"#{1,6} ", salida[-1]):
         salida.pop()
     return "\n\n".join(salida)
 
@@ -392,7 +392,7 @@ def _limitar_articulo(texto: str, limite: int = MAX_CARACTERES_ARTICULO) -> str:
 
 def sanitizar_busqueda(termino: str) -> str:
     """Limpia el término extraído por el LLM para optimizar la búsqueda en Kiwix."""
-    termino = re.sub(r'[^\w\s]', '', termino)
+    termino = re.sub(r'[^\w\s]', ' ', termino)
     palabras = termino.split()
     return " ".join(palabras[:5])
 
@@ -447,7 +447,7 @@ def _obtener_termino_sugerido(termino: str) -> str:
 
 LIMITES_POR_ARTICULO = [4500, 2500]  # el 1.º (mejor coincidencia) pesa más que el 2.º
 
-def ejecutar_recuperacion_kiwix(query: str) -> str:
+def ejecutar_recuperacion_kiwix(query: str, foco: str = "") -> str:
     query_limpia = sanitizar_busqueda(query)
     termino_busqueda = _obtener_termino_sugerido(query_limpia)
 
@@ -490,7 +490,7 @@ def ejecutar_recuperacion_kiwix(query: str) -> str:
                 continue
 
             limite = LIMITES_POR_ARTICULO[len(partes)]
-            cuerpo = _seleccionar_por_relevancia(bloques, query_limpia, limite)
+            cuerpo = _seleccionar_por_relevancia(bloques, f"{query_limpia} {foco}".strip(), limite)
             if not cuerpo:
                 continue
             titulo = ex.titulo or enlace
