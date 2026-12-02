@@ -4,6 +4,7 @@ DESCRIPCIÓN: Funciones de búsqueda y extracción de contenido desde Kiwix-serv
 """
 
 import logging
+import difflib
 import re
 import requests
 import unicodedata
@@ -403,8 +404,12 @@ def _normalizar_titulo_busqueda(texto: str) -> str:
     return " ".join(re.sub(r"[^\w\s]", " ", texto).split())
 
 
-def _obtener_termino_sugerido(termino: str) -> str:
-    """Usa las sugerencias de Kiwix para corregir y precisar el término de búsqueda."""
+def _sugerir(termino: str):
+    """Usa las sugerencias de Kiwix. Devuelve (titulo, es_titulo).
+
+    es_titulo=True si el término coincide con un artículo (exacto o corrección
+    ortográfica); False si no hay un título claro (p. ej. "país más grande").
+    """
     endpoint_sugerencias = f"{KIWIX_BASE_URL}/suggest"
     parametros = {
         "userlang": "es",
@@ -418,11 +423,11 @@ def _obtener_termino_sugerido(termino: str) -> str:
         sugerencias = res.json()
     except (requests.exceptions.RequestException, ValueError) as error:
         logger.warning("No se pudieron obtener sugerencias de Kiwix: %s", error)
-        return termino
+        return termino, False
 
     if not isinstance(sugerencias, list):
         logger.warning("Kiwix devolvió un formato de sugerencias inesperado.")
-        return termino
+        return termino, False
 
     titulos_sugeridos = [
         sugerencia["value"].strip()
@@ -433,72 +438,131 @@ def _obtener_termino_sugerido(termino: str) -> str:
         and sugerencia["value"].strip()
     ]
     if not titulos_sugeridos:
-        return termino
+        return termino, False
 
     termino_normalizado = _normalizar_titulo_busqueda(termino)
-    return next(
-        (
-            titulo
-            for titulo in titulos_sugeridos
-            if _normalizar_titulo_busqueda(titulo) == termino_normalizado
-        ),
-        titulos_sugeridos[0],
+    exacto = next(
+        (t for t in titulos_sugeridos if _normalizar_titulo_busqueda(t) == termino_normalizado),
+        None,
     )
+    if exacto:
+        return exacto, True
+    # La primera sugerencia solo vale si parece una corrección del término
+    # (typos, acentos), no una ampliación: "ADN" -> "ADN ligasa" desviaba la búsqueda.
+    primero = titulos_sugeridos[0]
+    parecido = difflib.SequenceMatcher(
+        None, termino_normalizado, _normalizar_titulo_busqueda(primero)
+    ).ratio()
+    if parecido >= 0.8:
+        return primero, True
+    return termino, False
+
+
+def _obtener_termino_sugerido(termino: str) -> str:
+    return _sugerir(termino)[0]
 
 LIMITES_POR_ARTICULO = [4500, 2500]  # el 1.º (mejor coincidencia) pesa más que el 2.º
 
+# Superlativos y palabras-etiqueta: cambian cómo se busca
+_RE_SUPERLATIVO = re.compile(
+    r"\b(más|mas|mayor|menor|mejor|peor|primer[oa]?s?|último|ultimo|única|unico)\b",
+    re.IGNORECASE,
+)
+_ETIQUETAS_FOCO = {
+    "biografia", "definicion", "historia", "descripcion", "informacion", "resumen",
+    "caracteristicas", "datos", "significado", "tamano",
+}
+
+
+def _foco_para_busqueda(foco: str, n: int = 4) -> str:
+    palabras = [p for p in re.findall(r"\w+", foco)
+                if _normalizar_titulo_busqueda(p) not in _ETIQUETAS_FOCO]
+    return " ".join(palabras[:n])
+
+
+def _patrones_busqueda(query_limpia: str, foco: str, titulo: str, es_titulo: bool) -> list:
+    """Orden de intentos.
+
+    - Entidad con artículo propio ("Albert Einstein | premios"): primero el título.
+    - Sin título claro o con superlativo ("país más grande", "Perú | montaña más
+      alta"): primero búsqueda de texto con tema + aspecto, y el título como respaldo.
+    """
+    foco_b = _foco_para_busqueda(foco)
+    combinado = " ".join(f"{query_limpia} {foco_b}".split()[:6])
+    superlativo = bool(_RE_SUPERLATIVO.search(f"{query_limpia} {foco}"))
+    if es_titulo and not superlativo:
+        patrones = [titulo, combinado]
+    else:
+        patrones = [combinado, titulo]
+    return list(dict.fromkeys(p for p in patrones if p.strip()))
+
+
+def _recuperar(patron: str, consulta: str):
+    """Busca `patron` y arma el contexto. Devuelve (contexto, None) o (None, mensaje)."""
+    res = requests.get(
+        f"{KIWIX_BASE_URL}/search",
+        params={"books.name": KIWIX_BOOK_NAME, "pattern": patron, "userlang": "es"},
+        timeout=4,
+    )
+    if res.status_code != 200:
+        return None, f"ERROR: Kiwix respondió con código HTTP {res.status_code}"
+    res.encoding = "utf-8"
+
+    extractor_enlaces = _ExtractorEnlacesBusqueda()
+    extractor_enlaces.feed(res.text)
+    resultados = [(h.split("#")[0], t) for h, t in extractor_enlaces.enlaces]
+    if not resultados:
+        return None, "No se encontraron artículos específicos en los resultados de búsqueda local."
+
+    titulo_buscado = _normalizar_titulo_busqueda(patron)
+    exacta = next((h for h, t in resultados if _normalizar_titulo_busqueda(t) == titulo_buscado), None)
+    enlaces = ([exacta] if exacta else []) + [h for h, _ in resultados if h != exacta]
+    enlaces = list(dict.fromkeys(enlaces))[:4]  # candidatos extra por si alguno es desambiguación
+
+    partes, fuentes = [], []
+    for enlace in enlaces:
+        if len(partes) >= len(LIMITES_POR_ARTICULO):
+            break
+        url = f"{KIWIX_BASE_URL}{enlace}"
+        r = requests.get(url, timeout=4)
+        if r.status_code != 200:
+            continue
+        r.encoding = "utf-8"
+
+        ex = _ExtractorArticulo()
+        ex.feed(r.text)
+        ex.cerrar()
+        bloques = _filtrar_bloques(ex.bloques)
+        if not bloques or _es_desambiguacion(bloques):
+            continue
+
+        limite = LIMITES_POR_ARTICULO[len(partes)]
+        cuerpo = _seleccionar_por_relevancia(bloques, consulta, limite)
+        if not cuerpo:
+            continue
+        titulo = ex.titulo or enlace
+        partes.append(_limitar_articulo(f"### {titulo}\nFuente: {url}\n\n{cuerpo}", limite + 200))
+        fuentes.append(url)
+
+    if not partes:
+        return None, "Se encontraron enlaces pero no se pudo cargar contenido útil de los artículos."
+    return f"Fuentes locales consultadas: {', '.join(fuentes)}\n\n" + "\n\n".join(partes), None
+
+
 def ejecutar_recuperacion_kiwix(query: str, foco: str = "") -> str:
     query_limpia = sanitizar_busqueda(query)
-    termino_busqueda = _obtener_termino_sugerido(query_limpia)
+    titulo, es_titulo = _sugerir(query_limpia)
+    consulta = f"{query_limpia} {foco}".strip()   # solo para elegir secciones del artículo
 
+    mensaje = "No se encontraron artículos específicos en los resultados de búsqueda local."
     try:
-        res = requests.get(
-            f"{KIWIX_BASE_URL}/search",
-            params={"books.name": KIWIX_BOOK_NAME, "pattern": termino_busqueda, "userlang": "es"},
-            timeout=4,
-        )
-        if res.status_code != 200:
-            return f"ERROR: Kiwix respondió con código HTTP {res.status_code}"
-        res.encoding = "utf-8"
-
-        extractor_enlaces = _ExtractorEnlacesBusqueda()
-        extractor_enlaces.feed(res.text)
-        resultados = [(h.split("#")[0], t) for h, t in extractor_enlaces.enlaces]
-        if not resultados:
-            return "No se encontraron artículos específicos en los resultados de búsqueda local."
-
-        titulo_buscado = _normalizar_titulo_busqueda(termino_busqueda)
-        exacta = next((h for h, t in resultados if _normalizar_titulo_busqueda(t) == titulo_buscado), None)
-        enlaces = ([exacta] if exacta else []) + [h for h, _ in resultados if h != exacta]
-        enlaces = list(dict.fromkeys(enlaces))[:4]  # candidatos extra por si alguno es desambiguación
-
-        partes, fuentes = [], []
-        for enlace in enlaces:
-            if len(partes) >= len(LIMITES_POR_ARTICULO):
-                break
-            url = f"{KIWIX_BASE_URL}{enlace}"
-            r = requests.get(url, timeout=4)
-            if r.status_code != 200:
-                continue
-            r.encoding = "utf-8"
-
-            ex = _ExtractorArticulo()
-            ex.feed(r.text)
-            ex.cerrar()
-            bloques = _filtrar_bloques(ex.bloques)
-            if not bloques or _es_desambiguacion(bloques):
-                continue
-
-            limite = LIMITES_POR_ARTICULO[len(partes)]
-            cuerpo = _seleccionar_por_relevancia(bloques, f"{query_limpia} {foco}".strip(), limite)
-            if not cuerpo:
-                continue
-            titulo = ex.titulo or enlace
-            partes.append(_limitar_articulo(f"### {titulo}\nFuente: {url}\n\n{cuerpo}", limite + 200))
-            fuentes.append(url)
-
-        if not partes:
-            return "Se encontraron enlaces pero no se pudo cargar contenido útil de los artículos."
-        return f"Fuentes locales consultadas: {', '.join(fuentes)}\n\n" + "\n\n".join(partes)
+        for patron in _patrones_busqueda(query_limpia, foco, titulo, es_titulo):
+            contexto, falla = _recuperar(patron, consulta)
+            if contexto:
+                return contexto
+            mensaje = falla
+            if falla.startswith("ERROR"):
+                return falla
+        return mensaje
     except requests.exceptions.RequestException as e:
         return f"ERROR: No se pudo conectar con Kiwix en {KIWIX_BASE_URL} ({e})."
