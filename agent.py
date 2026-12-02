@@ -3,14 +3,14 @@ MÓDULO: agent.py
 DESCRIPCIÓN: Agente de búsqueda local optimizado para Qwen3-1.7B (4 bits) + Kiwix.
 
 Ideas clave:
-  1. Decisión en UNA línea: "BUSCAR: <tema> | <aspecto>" o "DIRECTO".
-     Con gramática GBNF (llama.cpp) el formato queda garantizado.
-  2. El <tema> va al buscador de Kiwix (título del artículo) y el <aspecto>
-     solo sirve para elegir las secciones más relevantes del artículo.
-  3. Modo no-thinking (/no_think) + limpieza de <think> por si se cuela.
-  4. Fallback seguro: si el formato falla, se buscan palabras clave de la pregunta.
-  5. Si Kiwix no devuelve datos, NO se llama al modelo (evita alucinaciones).
-  6. Historial por pares y recortado según la fase (decisión / respuesta).
+  1. Charla (saludos/despedidas) se detecta SIN modelo: el 1.7B tendía a buscar.
+  2. Decisión en UNA línea: "BUSCAR: <tema> | <aspecto>" (gramática GBNF) o "DIRECTO".
+  3. Memoria de tema: se le pasa al modelo el tema de la conversación y los
+     seguimientos ("¿y dónde nació?") se resuelven de forma determinista.
+  4. Recuperación con autocomprobación: si el contexto no cubre el aspecto
+     preguntado, se reintenta con otras consultas y se elige la mejor.
+  5. Modo no-thinking (/no_think), muestreo recomendado, contexto acotado.
+  6. Sin datos en Kiwix -> no se llama al modelo (evita alucinaciones).
 """
 
 import re
@@ -22,16 +22,18 @@ from kiwix_client import ejecutar_recuperacion_kiwix
 try:
     from config import MAX_CONTEXTO_CHARS
 except ImportError:
-    # Kiwix ya limita ~7000 caracteres (4500 + 2500) más cabeceras
-    MAX_CONTEXTO_CHARS = 8000
+    MAX_CONTEXTO_CHARS = 8000   # Kiwix ya limita ~7000 caracteres + cabeceras
 
 historial_chat = []
+ESTADO = {"tema": None}         # último tema sobre el que se encontraron datos
 
-USAR_GRAMATICA = True   # requiere llama.cpp server; si falla, reintenta sin ella
-HIST_DECISION = 6       # mensajes de historial que ve la fase de decisión
-HIST_RESPUESTA = 4      # mensajes de historial que ve la fase de respuesta
+USAR_GRAMATICA = True           # requiere llama.cpp server; si falla, reintenta sin ella
+USAR_REINTENTOS = False         # reintentos por cobertura: empeoraron 4 de 13 casos y no mejoraron ninguno
+UMBRAL_COBERTURA = 0.6
+MARGEN_MEJORA = 0.1
+HIST_DECISION = 6
+HIST_RESPUESTA = 4
 
-# Muestreo recomendado por Qwen para modo no-thinking (nunca greedy puro).
 PARAMS_DECISION = dict(temperature=0.1, top_p=0.8, top_k=20, max_tokens=48)
 PARAMS_RESPUESTA = dict(temperature=0.7, top_p=0.8, top_k=20,
                         presence_penalty=1.0, max_tokens=700)
@@ -49,6 +51,10 @@ PATRON_CHARLA = re.compile(
     r"hasta luego|qu[eé] tal|c[oó]mo est[aá]s|qui[eé]n eres|qu[eé] eres)\b",
     re.IGNORECASE,
 )
+PATRON_SEGUIMIENTO = re.compile(
+    r"^\W*y\b|\b(él|ella|ellos|ellas|su|sus|ese|esa|esos|esas|eso|ahí|allí)\b",
+    re.IGNORECASE,
+)
 
 PREFIJOS_SIN_DATOS = ("No se encontraron", "Se encontraron enlaces pero")
 
@@ -57,21 +63,23 @@ Responde con UNA sola línea, sin explicaciones:
 - BUSCAR: <tema principal> | <aspecto concreto>
 - DIRECTO   (solo saludos, agradecimientos o charla casual)
 
-El tema principal es el título del artículo de Wikipedia (1 a 4 palabras).
+El tema principal es el título de un artículo de Wikipedia (1 a 4 palabras):
+la persona, lugar, cosa o conjunto que contiene la respuesta.
 El aspecto concreto es lo que se quiere saber (puede quedar vacío).
-Si la pregunta usa pronombres o referencias ("él", "eso", "¿y cuándo nació?"),
-reemplázalos por el tema concreto usando el historial.
+El tema NUNCA es un verbo ni una palabra suelta como "nació" o "murió".
+Si la pregunta no nombra ningún tema ("¿y dónde nació?", "¿en qué año murió?"),
+usa el "Tema de la conversación" indicado.
 Ante la duda, usa BUSCAR.
 
 Ejemplos:
-Usuario: ¿Quién fue Nikola Tesla?
-BUSCAR: Nikola Tesla | biografía
+Usuario: ¿Quién fue Marie Curie?
+BUSCAR: Marie Curie | biografía
 
-Usuario (después de hablar de Nikola Tesla): ¿y dónde nació?
-BUSCAR: Nikola Tesla | lugar de nacimiento
+Usuario: (Tema de la conversación: Marie Curie) ¿y dónde nació?
+BUSCAR: Marie Curie | lugar de nacimiento
 
-Usuario: ¿Cuál es la capital de Francia?
-BUSCAR: Francia | capital
+Usuario: ¿Cuál es el desierto más grande de África?
+BUSCAR: África | desierto más grande
 
 Usuario: Hola, gracias
 DIRECTO"""
@@ -80,7 +88,18 @@ PROMPT_RESPUESTA_BUSQUEDA = (
     "Eres un asistente preciso y directo. Responde SIEMPRE en español. "
     "Usa únicamente el contexto local proporcionado; la sección 'Datos clave' "
     "y las secciones del artículo contienen los detalles. Si el contexto no "
-    "contiene la respuesta, dilo claramente. No inventes datos."
+    "responde la pregunta de forma explícita, di que no encontraste ese dato "
+    "en la enciclopedia local; es preferible eso a adivinar. No inventes datos."
+)
+
+# Alternativa (se prueba como variante en evaluar.py): el modelo ya responde con su
+# conocimiento cuando el contexto falla; así al menos lo avisa y el usuario lo sabe.
+PROMPT_RESPUESTA_CONOCIMIENTO = (
+    "Eres un asistente preciso y directo. Responde SIEMPRE en español. "
+    "Usa primero el contexto local proporcionado. Si el contexto no responde la "
+    "pregunta, puedes responder con tu conocimiento general solo si estás seguro, "
+    "empezando con 'No lo encontré en la enciclopedia local, pero según mi "
+    "conocimiento general:'. Si no estás seguro, di que no lo sabes. No inventes datos."
 )
 
 PROMPT_RESPUESTA_DIRECTA = (
@@ -96,6 +115,21 @@ le les se te nos dime dame explica explicame cuentame hablame habla favor
 puedes puede podrias podria quiero quisiera saber sabes conoces
 """.split())
 
+# Palabras que el modelo usa como "etiqueta" del aspecto y que no aparecen en el texto
+_ETIQUETAS = set("""
+biografia definicion historia descripcion informacion resumen caracteristicas
+datos significado fecha lugar ano nombre autor ganador muerte nacimiento inicio
+""".split())
+
+_ANCLAS_CHARLA = {"hola", "buenas", "buenos", "gracias", "ok", "vale", "genial",
+                  "perfecto", "adios", "chao", "chau", "hasta", "saludos",
+                  "entendido", "listo"}
+_RELLENO_CHARLA = _ANCLAS_CHARLA | set("""
+dias tardes noches muchas luego que tal como estas eso es todo nada mas bien de
+por favor claro amigo asistente y tu te el la si no muy bueno buena un saludo
+cuidate nos vemos ver ayuda informacion respuesta explicacion
+""".split())
+
 
 # ------------------------------------------------------------------ utilidades
 def _normalizar(texto: str) -> str:
@@ -104,7 +138,7 @@ def _normalizar(texto: str) -> str:
 
 
 def _palabras_clave(texto: str, n: int = 5) -> str:
-    """Quita palabras vacías de la pregunta: '¿Cuál es la capital de Francia?' -> 'capital Francia'."""
+    """'¿Cuál es la capital de Francia?' -> 'capital Francia'."""
     utiles = [p for p in re.findall(r"\w+", texto)
               if len(p) > 2 and _normalizar(p) not in _STOPWORDS]
     return " ".join(utiles[:n])
@@ -122,8 +156,13 @@ def _no_think(texto: str) -> str:
     return f"{texto}\n/no_think"
 
 
+def reiniciar():
+    """Nueva conversación."""
+    historial_chat.clear()
+    ESTADO["tema"] = None
+
+
 def _historial_reciente(n: int, max_chars: int):
-    """Últimos n mensajes (par), con las respuestas largas recortadas."""
     n = n - (n % 2)
     recientes = historial_chat[-n:] if n > 0 else []
     salida = []
@@ -139,15 +178,31 @@ def _termino_valido(termino: str) -> bool:
     t = termino.strip()
     if not t or len(t) > 80:
         return False
-    # Descarta placeholders copiados del prompt
     return "<" not in t and "tema principal" not in t.lower()
 
 
-def _es_charla(texto: str) -> bool:
-    """DIRECTO solo se acepta para saludos o mensajes cortos que no son preguntas."""
+def _es_charla_pura(texto: str) -> bool:
+    """Saludo/agradecimiento/despedida sin contenido: no hace falta ni preguntar al modelo."""
+    palabras = [_normalizar(p) for p in re.findall(r"\w+", texto)]
+    return (bool(palabras) and len(palabras) <= 8
+            and any(p in _ANCLAS_CHARLA for p in palabras)
+            and all(p in _RELLENO_CHARLA for p in palabras))
+
+
+def _es_charla_laxa(texto: str) -> bool:
+    """Valida un DIRECTO del modelo: saludo o mensaje corto que no es pregunta."""
     return bool(PATRON_CHARLA.search(texto)) or (
         "?" not in texto and len(texto.split()) <= 5
     )
+
+
+def _es_seguimiento(pregunta: str) -> bool:
+    return bool(PATRON_SEGUIMIENTO.search(pregunta))
+
+
+def _tiene_nombre_propio(pregunta: str) -> bool:
+    palabras = re.findall(r"\w+", pregunta)
+    return any(p[0].isupper() or p.isdigit() for p in palabras[1:])
 
 
 def _es_error(contexto: str) -> bool:
@@ -158,12 +213,56 @@ def _sin_datos(contexto: str) -> bool:
     return not contexto.strip() or contexto.startswith(PREFIJOS_SIN_DATOS)
 
 
+def _tokens(texto: str):
+    """Raíces (5 letras) de las palabras con contenido; ignora etiquetas genéricas."""
+    out = set()
+    for p in re.findall(r"\w+", texto):
+        n = _normalizar(p)
+        if n in _STOPWORDS or n in _ETIQUETAS:
+            continue
+        if len(n) > 3 or n.isdigit():
+            out.add(n[:5])
+    return out
+
+
+def _cobertura(contexto: str, aspecto: str) -> float:
+    """Mayor fracción de palabras del aspecto presentes en UN mismo párrafo del contexto."""
+    toks = _tokens(aspecto)
+    if not toks:
+        return 1.0
+    mejor = 0.0
+    for par in contexto.split("\n"):
+        pn = _normalizar(par)
+        if len(pn) < 30:
+            continue
+        mejor = max(mejor, sum(t in pn for t in toks) / len(toks))
+    return mejor
+
+
 # ------------------------------------------------------------------ fases
+def _resolver_seguimiento(pregunta, tema, aspecto):
+    """Si es un seguimiento sin nombre propio, el tema es el de la conversación."""
+    tema_conv = ESTADO["tema"]
+    if (tema_conv and _es_seguimiento(pregunta)
+            and not _tiene_nombre_propio(pregunta)
+            and _normalizar(tema) != _normalizar(tema_conv)):
+        aspecto = _palabras_clave(f"{tema} {aspecto}") or _palabras_clave(pregunta)
+        tema = tema_conv
+    return tema, aspecto
+
+
 def _decidir(pregunta: str):
     """Devuelve (accion, tema, aspecto)."""
+    if not historial_chat:
+        ESTADO["tema"] = None
+    if _es_charla_pura(pregunta):
+        return "directo", None, None
+
+    tema_conv = ESTADO["tema"]
+    contenido = pregunta if not tema_conv else f"(Tema de la conversación: {tema_conv}) {pregunta}"
     mensajes = [{"role": "system", "content": PROMPT_DECISION}]
     mensajes.extend(_historial_reciente(HIST_DECISION, 300))
-    mensajes.append({"role": "user", "content": _no_think(pregunta)})
+    mensajes.append({"role": "user", "content": _no_think(contenido)})
 
     params = dict(PARAMS_DECISION)
     if USAR_GRAMATICA:
@@ -182,28 +281,62 @@ def _decidir(pregunta: str):
         tema = tema.strip(" []\"'<>")
         aspecto = aspecto.strip(" []\"'<>")
         if _termino_valido(tema):
-            return "buscar", tema, aspecto
-    elif PATRON_DIRECTO.search(salida) and _es_charla(pregunta):
+            return ("buscar",) + _resolver_seguimiento(pregunta, tema, aspecto)
+    elif PATRON_DIRECTO.search(salida) and _es_charla_laxa(pregunta):
         return "directo", None, None
 
     # Formato roto, placeholder o DIRECTO dudoso: búsqueda segura
-    return "buscar", _palabras_clave(pregunta) or pregunta, ""
+    tema, aspecto = _resolver_seguimiento(pregunta, _palabras_clave(pregunta) or pregunta, "")
+    return "buscar", tema, aspecto
 
 
 def _buscar(tema: str, aspecto: str, pregunta: str) -> str:
-    contexto = ejecutar_recuperacion_kiwix(tema, aspecto)
-    if _sin_datos(contexto):
-        # Segundo intento con las palabras clave de la pregunta original
+    """Busca en Kiwix. Si no hay datos, reintenta con las palabras clave de la pregunta.
+
+    Con USAR_REINTENTOS=True además reintenta cuando el contexto no cubre el aspecto
+    (desactivado por defecto: en las pruebas reemplazaba contextos buenos por peores).
+    """
+    mejor = ejecutar_recuperacion_kiwix(tema, aspecto)
+    if _es_error(mejor):
+        return mejor
+
+    if _sin_datos(mejor):
         alt = _palabras_clave(pregunta)
         if alt and _normalizar(alt) != _normalizar(tema):
-            contexto = ejecutar_recuperacion_kiwix(alt, alt)
-    return contexto
+            ctx = ejecutar_recuperacion_kiwix(alt, alt)
+            if not _es_error(ctx) and not _sin_datos(ctx):
+                return ctx
+        return mejor
+
+    if not USAR_REINTENTOS:
+        return mejor
+
+    mejor_cob = _cobertura(mejor, aspecto)
+    if mejor_cob >= UMBRAL_COBERTURA:
+        return mejor
+    consulta = f"{tema} {aspecto}".strip()
+    vistos = {_normalizar(tema)}
+    for alt in (_palabras_clave(consulta, 5), _palabras_clave(pregunta, 5)):
+        clave = _normalizar(alt)
+        if not alt or clave in vistos:
+            continue
+        vistos.add(clave)
+        ctx = ejecutar_recuperacion_kiwix(alt, alt)
+        if _es_error(ctx) or _sin_datos(ctx):
+            continue
+        cob = _cobertura(ctx, aspecto)
+        if cob > mejor_cob + MARGEN_MEJORA:
+            mejor, mejor_cob = ctx, cob
+        if mejor_cob >= UMBRAL_COBERTURA:
+            break
+    return mejor
 
 
 def _responder_con_contexto(pregunta: str, contexto: str) -> str:
     if len(contexto) > MAX_CONTEXTO_CHARS:  # corte en límite de párrafo
         contexto = contexto[:MAX_CONTEXTO_CHARS].rsplit("\n\n", 1)[0]
     prompt = (
+        f"Pregunta: {pregunta}\n\n"
         f"Contexto local:\n{contexto}\n\n"
         f"Pregunta: {pregunta}\n"
         "Responde de forma natural y sintética en español (máximo 5 frases, "
@@ -223,12 +356,11 @@ def _responder_directo(pregunta: str) -> str:
 
 
 def _guardar_historial(pregunta: str, respuesta: str):
-    global historial_chat
     historial_chat.append({"role": "user", "content": pregunta})
     historial_chat.append({"role": "assistant", "content": respuesta})
     limite = MAX_HISTORIAL - (MAX_HISTORIAL % 2)  # siempre par
     if limite > 0 and len(historial_chat) > limite:
-        historial_chat = historial_chat[-limite:]
+        del historial_chat[:-limite]
 
 
 # ------------------------------------------------------------------ API pública
@@ -243,6 +375,7 @@ def agente_react_con_memoria(pregunta: str) -> str:
             if _sin_datos(contexto):
                 respuesta = "No encontré información sobre eso en la enciclopedia local."
             else:
+                ESTADO["tema"] = tema
                 respuesta = _responder_con_contexto(pregunta, contexto)
         else:
             respuesta = _responder_directo(pregunta)
