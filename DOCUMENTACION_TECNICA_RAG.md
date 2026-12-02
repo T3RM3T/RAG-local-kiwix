@@ -1,8 +1,8 @@
 # Documentación técnica del asistente RAG local
 
 **Proyecto:** asistente de consola offline con recuperación documental
-**Fecha de revisión:** 1 de diciembre de 2026
-**Ámbito:** `main.py`, `agent.py`, `config.py`, `kiwix_client.py`, `consulta.py`, `evaluar.py`, `test_debug.py`, `resultados_eval.json` y `requirements.txt`
+**Fecha de revisión:** 2 de diciembre de 2026
+**Ámbito:** `main.py`, `agent.py`, `config.py`, `kiwix_client.py`, `consulta.py`, `evaluar3.0.py`, `test_evaluar3.py`, `test_debug.py`, `resultados_eval.json` y `requirements.txt`
 
 ## 1. Descripción general
 
@@ -26,8 +26,8 @@ Los servicios predeterminados usan `localhost`; por tanto, no se realiza una con
 | `kiwix_client.py` | Normaliza consultas, consulta Kiwix, limpia HTML y selecciona el contexto relevante. |
 | `consulta.py` | Prueba manualmente normalización y sanitización de consultas. |
 | `test_debug.py` | Realiza una recuperación manual fija sobre “Simon bolivar”. |
-| `evaluar.py` | Ejecuta un banco de 22 casos y compara seis configuraciones del agente. |
-| `resultados_eval.json` | Conserva el detalle de una ejecución del banco de evaluación. |
+| `evaluar3.0.py` | Compara variantes con recuperación y una línea base del modelo sin Kiwix. |
+| `resultados_eval.json` | Conserva el detalle de las repeticiones del banco de evaluación. |
 
 ## 3. Flujo de ejecución
 
@@ -195,12 +195,122 @@ python consulta.py
 Banco de evaluación:
 
 ```powershell
-python evaluar.py
-python evaluar.py --variantes base,thinking --casos tesla,hierro -v
-python evaluar.py --rep 3 --out resultados_eval.json
+python evaluar3.0.py
+python evaluar3.0.py --variantes base,thinking --casos tesla,hierro -v
+python evaluar3.0.py --variantes base,sin_kiwix --casos tesla,hierro -v
+python evaluar3.0.py --rep 3 --out resultados_eval.json
 ```
 
-La evaluación utiliza 22 turnos distribuidos en casos de hechos, conversaciones cortas y entradas inexistentes. Los resultados detallados se guardan en JSON.
+La evaluación utiliza los casos definidos en `evaluar3.0.py`, que incluyen hechos, conversaciones cortas y entradas inexistentes.
+
+#### 7.1 Propósito y alcance
+
+`evaluar3.0.py` compara configuraciones del agente sobre las mismas preguntas. Para cada variante reinicia la memoria, ejecuta todos los casos seleccionados y conserva tanto la respuesta final como los datos de decisión y recuperación. Puede repetir el banco varias veces para observar variaciones debidas al muestreo.
+
+La ejecución calcula primero si la respuesta cumple las claves esperadas y si la decisión coincide con el tipo de caso. Después clasifica los fallos para localizar la fase responsable:
+
+| Clase | Significado |
+|---|---|
+| `DECISION` | seleccionó `BUSCAR` cuando debía usar `DIRECTO`, o al contrario |
+| `RETRIEVAL` | el dato esperado no apareció en el contexto recuperado |
+| `GENERACION` | el dato apareció en el contexto, pero el modelo no lo utilizó |
+| `CONOCIMIENTO` | ocurrió en `sin_kiwix` y el modelo sin recuperación no respondió correctamente |
+| `ALUCINACION` | una entidad inexistente no produjo una negativa válida |
+
+#### 7.2 Opciones de ejecución
+
+| Opción | Uso |
+|---|---|
+| `--variantes` | Lista las variantes separadas por comas |
+| `--casos` | Lista los casos separados por comas |
+| `--rep` | Número de ejecuciones repetidas del conjunto |
+| `--out` | Ruta del archivo JSON de salida |
+| `-v`, `--verbose` | Muestra la respuesta inicial de cada fallo |
+| `--sin-calentar` | Evita la ejecución preliminar de calentamiento |
+
+Ejemplo dirigido:
+
+```powershell
+python evaluar3.0.py --variantes base,sin_kiwix --casos tesla,hierro --rep 3 -v --out resultados_eval.json
+```
+
+`--rep 3` repite cada caso tres veces y guarda cada repetición bajo `rep: 0`, `rep: 1` y `rep: 2`. Con temperatura distinta de cero, las repeticiones permiten observar variación en la generación.
+
+#### 7.3 Variantes
+
+| Variante | Cambio aplicado |
+|---|---|
+| `base` | Usa los ajustes actuales de `agent.py` |
+| `sin_kiwix` | Responde por conocimiento interno sin decisión ni recuperación |
+| `sin_gramatica` | Desactiva la gramática GBNF de decisión |
+| `sin_foco` | Elimina el foco tema/aspecto en la recuperación |
+| `con_reintentos` | Activa comprobación de cobertura y una segunda búsqueda |
+| `conocimiento` | Utiliza el prompt alternativo de conocimiento |
+| `temp_baja` | Cambia la temperatura de respuesta a `0.3` |
+| `ctx_corto` | Limita el contexto a `4000` caracteres |
+| `thinking` | Cambia parámetros de muestreo para razonamiento |
+
+`sin_kiwix` no tiene una decisión verificable. Por ello `accion_ok` es `null` y no se incluye en el porcentaje de decisiones. Las respuestas factuales incorrectas se clasifican como `CONOCIMIENTO`.
+
+#### 7.4 Bancos de casos
+
+Los casos pueden contener uno o varios turnos. Los turnos consecutivos comparten historial dentro del mismo caso. Esto permite comprobar referencias conversacionales como “¿y dónde nació?” o “¿y cuándo murió?”.
+
+Las claves esperadas son grupos de alternativas. Cada grupo admite varias expresiones normalizadas y la respuesta solo cumple el caso cuando contiene al menos una alternativa de cada grupo. La normalización elimina mayúsculas y tildes.
+
+Los casos existentes cubren:
+
+- hechos históricos y geográficos;
+- respuestas científicas;
+- seguimiento conversacional;
+- saludos y despedidas;
+- peticiones directas de texto o código;
+- una entidad inexistente que debe producir una negativa.
+
+#### 7.5 Campos del resumen de consola
+
+Al finalizar, la tabla muestra:
+
+- `acción%`: porcentaje de decisiones correctas, excluyendo `sin_kiwix`;
+- `claves%`: porcentaje de respuestas que contienen las claves esperadas;
+- `idioma%`: porcentaje de respuestas sin caracteres CJK inesperados;
+- `retr.`: cantidad de fallos `RETRIEVAL`;
+- `gen.`: cantidad de fallos `GENERACION` y `ALUCINACION`;
+- `conoc.`: cantidad de fallos `CONOCIMIENTO`;
+- `med(s)`: mediana de tiempo de ejecución por turno.
+
+No se deben interpretar estas cifras como porcentaje de éxito general si no se conoce el número de repeticiones y casos seleccionados.
+
+#### 7.6 Estructura de `resultados_eval.json`
+
+La raíz es un objeto indexado por variante. Cada variante contiene una lista de objetos, cada uno por turno:
+
+| Campo | Significado |
+|---|---|
+| `pregunta` | Texto enviado al agente |
+| `respuesta` | Texto generado |
+| `segundos` | Tiempo medido del turno |
+| `accion` | Decisión registrada: `buscar`, `directo` o `sin_kiwix` |
+| `tema` | Tema extraído por el decodificador |
+| `aspecto` | Aspecto solicitado por la pregunta |
+| `accion_ok` | Coincidencia con la acción esperada; `null` sin Kiwix |
+| `claves_ok` | Cumplimiento de todas las claves esperadas |
+| `idioma_ok` | Ausencia de caracteres CJK inesperados |
+| `en_contexto` | Presencia de las claves en el contexto recuperado |
+| `ctx_chars` | Caracteres disponibles en el contexto |
+| `titulos` | Encabezados de secciones o títulos recuperados |
+| `cobertura` | Cobertura numérica calculada sobre el contexto |
+| `reintento` | Indica si hubo más de una búsqueda |
+| `fallo` | Clasificación principal del error, o `null` |
+| `caso` | Identificador del caso del banco |
+| `rep` | Índice de repetición |
+
+Para interpretar un error:
+
+1. revise `accion_ok` y `fallo`;
+2. compare `en_contexto` con `ctx_chars` y `titulos`;
+3. lea `respuesta` para confirmar si la clave faltó o fue mal presentada;
+4. use varias repeticiones antes de atribuir el cambio a una configuración.
 
 ## 8. Seguridad y privacidad
 
@@ -227,6 +337,7 @@ La evaluación utiliza 22 turnos distribuidos en casos de hechos, conversaciones
 - [agent.py](./agent.py)
 - [config.py](./config.py)
 - [kiwix_client.py](./kiwix_client.py)
-- [evaluar.py](./evaluar.py)
+- [evaluar3.0.py](./evaluar3.0.py)
+- [test_evaluar3.py](./test_evaluar3.py)
 - [resultados_eval.json](./resultados_eval.json)
 - [requirements.txt](./requirements.txt)

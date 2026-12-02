@@ -1,6 +1,6 @@
 # Informe técnico del proyecto RAG local
 
-**Fecha de revisión:** 1 de diciembre de 2026
+**Fecha de revisión:** 2 de diciembre de 2026
 **Alcance:** implementación Python, configuración, recursos locales y resultados de evaluación en `C:\IA_pruebas\RAG`.
 **Estado general:** prototipo funcional de consola con recuperación local y varias mejoras pendientes.
 
@@ -25,8 +25,9 @@ La implementación revisada es más robusta que la descrita previamente:
 | `agent.py` | Flujo ReAct simplificado, gramática opcional, fallback de búsqueda e historial limitado. |
 | `config.py` | Configuración parcial de endpoint LLM y parámetros de conocimiento e historial. |
 | `kiwix_client.py` | Sugerencias, búsqueda, extracción HTML, selección por relevancia y límites por artículo. |
-| `evaluar.py` | Compara decisiones, claves esperadas, idioma, recuperación y generación. |
-| `resultados_eval.json` | Resultado detallado de una ejecución con todas las variantes y un turno por caso. |
+| `evaluar3.0.py` | Compara decisiones, claves esperadas, idioma, recuperación y generación. |
+| `test_evaluar3.py` | Prueba el modo `sin_kiwix` mediante sustitución controlada del módulo `agent`. |
+| `resultados_eval.json` | Resultado detallado de tres repeticiones de seis variantes sobre el banco ampliado. |
 
 No existe una base vectorial, embeddings, persistencia conversacional ni una API web.
 
@@ -72,60 +73,63 @@ El contexto llama.cpp de `4096` contiene prompt y generación. Los presupuestos 
 
 ## 6. Evaluación técnica
 
-El archivo `resultados_eval.json` contiene una ejecución de `evaluar.py` con una repetición, 22 turnos por variante y seis variantes:
+El archivo `resultados_eval.json` contiene tres repeticiones, 114 registros por variante y seis variantes. Cada repetición ejecuta 38 turnos correspondientes a 33 casos del banco, con varios casos de seguimiento conversacional:
 
-| Variante | Acción correcta | Claves correctas | Idioma correcto | Recuperación | Generación/alucinación | Tiempo medio |
-|---|---:|---:|---:|---:|---:|---:|
-| `base` | 90.9 % | 95.5 % | 100 % | 0 | 1 | 26.72 s |
-| `sin_gramatica` | 90.9 % | 68.2 % | 100 % | 5 | 2 | 8.95 s |
-| `sin_foco` | 90.9 % | 81.8 % | 95.5 % | 1 | 3 | 15.37 s |
-| `temp_baja` | 90.9 % | 81.8 % | 100 % | 2 | 2 | 15.83 s |
-| `ctx_corto` | 90.9 % | 86.4 % | 100 % | 3 | 3 | 8.59 s |
-| `thinking` | 95.5 % | 86.4 % | 100 % | 2 | 1 | 17.34 s |
+| Variante | Acción correcta | Claves correctas | Idioma correcto | Recuperación | Generación/alucinación | Conocimiento | Tiempo mediano |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `base` | 94.7 % | 83.3 % | 100 % | 13 | 6 | 0 | 11.47 s |
+| `sin_kiwix` | — | 80.7 % | 100 % | 0 | 1 | 21 | 2.14 s |
+| `sin_foco` | 94.7 % | 86.0 % | 100 % | 15 | 1 | 0 | 5.35 s |
+| `ctx_corto` | 94.7 % | 84.2 % | 100 % | 14 | 4 | 0 | 4.26 s |
+| `con_reintentos` | 94.7 % | 76.3 % | 100 % | 18 | 9 | 0 | 8.02 s |
+| `conocimiento` | 94.7 % | 79.8 % | 98.2 % | 14 | 9 | 0 | 8.42 s |
 
 ### Interpretación
 
-- **`base` fue la configuración con mejores claves:** 95.5 %.
-- **`thinking` obtuvo la mejor clasificación de acciones:** 95.5 %.
-- **`sin_gramatica` tuvo el peor resultado de claves:** 68.2 % y cinco fallos clasificados como recuperación.
-- **Reducir el contexto a `4000` no mejora los hechos y aumenta los fallos de generación.**
-- **Eliminar el aspecto reduce la precisión y produjo caracteres CJK en una respuesta.**
-- **Las diferencias pueden verse afectadas por el tipo de muestreo y la ejecución única; no deben interpretarse como una prueba estadística con repetición suficiente.**
+- **`sin_foco` obtuvo el mayor porcentaje de claves:** 86.0 %.
+- **`base` quedó cerca, con 83.3 %**, y fue mejor que `ctx_corto`, `conocimiento` y `con_reintentos`.
+- **`con_reintentos` tuvo el peor resultado de claves:** 76.3 %, además de la mayor cantidad de fallos de recuperación y generación/alucinación.
+- **`sin_kiwix` alcanzó 80.7 % de claves**, pero produjo 21 fallos clasificados como conocimiento y no permite medir decisiones.
+- **Todas las variantes con recuperación conservaron una clasificación de acciones de 94.7 %**.
+- **Las cifras agregan tres repeticiones**, pero siguen siendo dependientes del modelo, del ZIM, del muestreo y del conjunto concreto de casos.
 
-La clasificación distingue cuatro causas:
+La clasificación distingue cinco causas:
 
 - `DECISION`: la acción entre búsqueda y directo no coincide con el caso esperado;
 - `RETRIEVAL`: el dato no aparece en el contexto recuperado;
 - `GENERACION`: el dato estaba en el contexto, pero el modelo no lo usó;
 - `ALUCINACION`: una entrada inexistente no produjo una negativa válida.
+- `CONOCIMIENTO`: el modelo sin recuperación falló al responder con conocimiento interno.
 
 ## 7. Hallazgos concretos
 
-### Riesgo alto: datos factuales erróneos
+### Riesgo alto: recuperación insuficiente
 
-En la variante base quedó un fallo de generación:
+Los datos actuales contienen 13 fallos `RETRIEVAL` en `base`, frente a 15 en `sin_foco`, 14 en `ctx_corto` y `conocimiento`, y 18 en `con_reintentos`. Esto indica que una parte relevante del error ocurre antes de la generación.
 
-- consulta: número atómico `26`;
-- respuesta base: “sodio (Na)”;
-- resultado esperado: hierro.
+**Impacto:** el modelo puede no disponer de las claves esperadas y responder de forma incompleta o negativa.
+**Recomendación:** investigar qué consultas y títulos producen cada recuperación fallida; no activar reintentos de forma global sin demostrar una mejora por caso.
 
-El dato sí estaba presente en el contexto, según el marcador `en_contexto=true`.
+### Riesgo alto: generación y alucinación
 
-**Impacto:** respuestas equivocadas con una estructura lingüística plausible.
-**Recomendación:** mejorar el prompt de extracción o validar hechos críticos con estructuras/documentos categóricos.
+`base` acumula seis fallos de generación/alucinación, `ctx_corto` cuatro y `con_reintentos`/`conocimiento` nueve cada uno. La variante sin Kiwix registra un fallo adicional de esta clase y 21 fallos de conocimiento.
 
-### Riesgo alto: pérdida de precisión sin gramática
+**Impacto:** el modelo puede omitir datos presentes en el contexto o producir información incorrecta sin recuperación documental.
+**Recomendación:** reforzar el prompt de extracción, validar hechos críticos y conservar una negativa fiable ante entidades inexistentes.
 
-La variante `sin_gramatica` produjo nombres de artículos incorrectos y preguntas erróneas en contextos conversacionales, por ejemplo Tesla, Bolívar y ADN.
+### Riesgo medio: variante sin recuperación
 
-**Impacto:** la decisión puede buscar el tema equivocado aunque el formato sea legible.
-**Recomendación:** mantener GBNF cuando sea compatible y conservar el reintento sin gramática como fallback.
+`sin_kiwix` alcanza 80.7 % de claves, pero su 21 fallos de conocimiento muestran una diferencia sustancial respecto a la precisión con contexto local.
 
-### Riesgo medio: saludos y agradecimientos mal encauzados
+**Impacto:** el conocimiento interno no es una línea base estable ni sustituye los datos del ZIM.
+**Recomendación:** usar esta variante como comparador controlado y no como comportamiento predeterminado.
 
-En varias variantes un cierre o saludo recibió búsqueda antes que respuesta directa. Esto representa una decisión errónea aunque el texto final pueda ser conversacional.
+### Riesgo medio: reintentos activados
 
-**Recomendación:** ampliar las pruebas del detector de charla y mantener una clasificación directa más conservadora.
+La variante `con_reintentos` empeora las métricas agregadas: registra menos claves y más fallos que `base`.
+
+**Impacto:** una segunda consulta puede introducir contexto menos útil o desplazar el dato relevante.
+**Recomendación:** mantener los reintentos desactivados hasta medir una política de selección que mejore casos individuales.
 
 ### Riesgo medio: configuración divergente
 
@@ -143,9 +147,9 @@ No se registran hash, tamaño ni procedencia del ZIM o el modelo en el repositor
 
 ### Riesgo medio: cobertura automatizada limitada
 
-El banco contiene 22 casos y una sola ejecución por variante. No hay pruebas unitarias persistentes ni fixtures HTTP controlados en el repositorio.
+El banco actual contiene 33 casos identificados y 38 turnos por repetición. Existe una prueba unitaria para el modo `sin_kiwix`; se obtuvieron dos pruebas ejecutables correctamente con `python -m unittest test_evaluar3.py`.
 
-**Recomendación:** añadir pruebas de parser HTML, historial, gramática, reintentos, errores HTTP y respuestas cortas.
+**Recomendación:** añadir fixtures HTTP controlados y ampliar las pruebas de parser HTML, historial, gramática, reintentos y respuestas cortas.
 
 ### Riesgo bajo: rutas y distribución
 
@@ -181,6 +185,6 @@ Antes de exposición externa se requieren autenticación, límites de entrada, a
 
 El sistema es un prototipo RAG local funcional que integra decisiones estructuradas, recuperación textual y generación local.
 
-Los datos de `resultados_eval.json` muestran un buen nivel de clasificación de acciones y cobertura léxica, pero también fallos relevantes: recuperación sin gramática, generación incorrecta de hechos y ambigüedades conversacionales.
+Los datos de `resultados_eval.json` muestran una clasificación de acciones estable en 94.7 % para las variantes con recuperación. `sin_foco` obtuvo la mejor proporción de claves (86.0 %), seguida de `base` (83.3 %), pero los índices agregados no deben interpretarse como evidencia concluyente de superioridad.
 
-La variante base fue la mejor en precisión de claves con una ejecución única. Antes de producción se recomienda repetir las pruebas, fijar los recursos, validar hechos críticos y ampliar el manejo de configuración y errores.
+Antes de producción se recomienda fijar los recursos, revisar los fallos por turno y caso, validar hechos críticos y ampliar las pruebas unitarias e HTTP. La versión actual conserva los reintentos desactivados por defecto y incluye una prueba automatizada del modo sin recuperación.
