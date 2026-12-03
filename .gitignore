@@ -1,0 +1,7 @@
+#datos
+*.zim
+#modelos
+*.gguf
+#py_cache__
+__pycache__/**
+#otros
