@@ -131,6 +131,7 @@ def iniciar_servicios(zim_path: str, model_path: str):
         "-c", "4096",
         "-t", "2"
     ]
+   
     p_llm = subprocess.Popen(cmd_llm, creationflags=creation_flags)
     procesos_activos.append(p_llm)
 

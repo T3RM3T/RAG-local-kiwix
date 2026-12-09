@@ -131,6 +131,8 @@ CASOS = {
     "peticion":[T("Dame un resumen de la historia de la humanidad")],
     "codigo":[T("Escribe un código en Python que calcule la suma de los primeros 100 números enteros", accion="directo", claves=[["def", "for", "sum", "range"]])],
     "inteligencia_artificial": [T("¿Qué es la inteligencia artificial?", [["maquina"]])],
+    "San marcos":[T("¿En qué año se fundó la Universidad Nacional Mayor de San Marcos?", [["1535"]], accion="buscar")],
+    "Qhapaq Ñan":[T("¿Qué es el Qhapaq Ñan?", [["camino", "imperial", "inca"]], accion="buscar")],
     
 }
 

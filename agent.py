@@ -4,7 +4,9 @@ DESCRIPCIÓN: Agente de búsqueda local optimizado para Qwen3-1.7B (4 bits) + Ki
 
 Ideas clave:
   1. Charla (saludos/despedidas) se detecta SIN modelo: el 1.7B tendía a buscar.
-  2. Decisión en UNA línea: "BUSCAR: <tema> | <aspecto>" (gramática GBNF) o "DIRECTO".
+  2. El modelo solo convierte la pregunta en una línea "BUSCAR: <tema> | <aspecto>"
+     (gramática GBNF). Charla, identidad y tareas (código, traducir) se enrutan por
+     reglas, no por el modelo: al ofrecerle DIRECTO lo elegía casi siempre.
   3. Memoria de tema: se le pasa al modelo el tema de la conversación y los
      seguimientos ("¿y dónde nació?") se resuelven de forma determinista.
   4. Recuperación con autocomprobación: si el contexto no cubre el aspecto
@@ -38,19 +40,13 @@ PARAMS_DECISION = dict(temperature=0.1, top_p=0.8, top_k=20, max_tokens=48)
 PARAMS_RESPUESTA = dict(temperature=0.7, top_p=0.8, top_k=20,
                         presence_penalty=1.0, max_tokens=700)
 
-GRAMATICA = r'''root ::= "BUSCAR: " tema " | " aspecto | "DIRECTO"
+GRAMATICA = r'''root ::= "BUSCAR: " tema " | " aspecto
 tema ::= [^|\n]{1,60}
 aspecto ::= [^|\n]{0,60}'''
 
 PATRON_THINK = re.compile(r"<think>[\s\S]*?(?:</think>|\Z)", re.IGNORECASE)
 PATRON_BUSCAR = re.compile(r"^\s*BUSCAR\s*:\s*(?P<t>.+?)\s*$",
                            re.IGNORECASE | re.MULTILINE)
-PATRON_DIRECTO = re.compile(r"^\s*DIRECTO\b", re.IGNORECASE | re.MULTILINE)
-PATRON_CHARLA = re.compile(
-    r"^\W*(hola|buen[oa]s|gracias|ok|vale|genial|perfecto|adi[oó]s|chao|"
-    r"hasta luego|qu[eé] tal|c[oó]mo est[aá]s|qui[eé]n eres|qu[eé] eres)\b",
-    re.IGNORECASE,
-)
 PATRON_SEGUIMIENTO = re.compile(
     r"^\W*y\b|\b(él|ella|ellos|ellas|su|sus|ese|esa|esos|esas|eso|ahí|allí)\b",
     re.IGNORECASE,
@@ -58,10 +54,9 @@ PATRON_SEGUIMIENTO = re.compile(
 
 PREFIJOS_SIN_DATOS = ("No se encontraron", "Se encontraron enlaces pero")
 
-PROMPT_DECISION = """Decides si una pregunta necesita buscar en Wikipedia.
+PROMPT_DECISION = """Conviertes una pregunta en una consulta para buscar en Wikipedia.
 Responde con UNA sola línea, sin explicaciones:
-- BUSCAR: <tema principal> | <aspecto concreto>
-- DIRECTO   (solo saludos, agradecimientos o charla casual)
+BUSCAR: <tema principal> | <aspecto concreto>
 
 El tema principal es el título de un artículo de Wikipedia (1 a 4 palabras):
 la persona, lugar, cosa o conjunto que contiene la respuesta.
@@ -69,7 +64,6 @@ El aspecto concreto es lo que se quiere saber (puede quedar vacío).
 El tema NUNCA es un verbo ni una palabra suelta como "nació" o "murió".
 Si la pregunta no nombra ningún tema ("¿y dónde nació?", "¿en qué año murió?"),
 usa el "Tema de la conversación" indicado.
-Ante la duda, usa BUSCAR.
 
 Ejemplos:
 Usuario: ¿Quién fue Marie Curie?
@@ -78,11 +72,8 @@ BUSCAR: Marie Curie | biografía
 Usuario: (Tema de la conversación: Marie Curie) ¿y dónde nació?
 BUSCAR: Marie Curie | lugar de nacimiento
 
-Usuario: ¿Cuál es el desierto más grande de África?
-BUSCAR: África | desierto más grande
-
-Usuario: Hola, gracias
-DIRECTO"""
+Usuario: ¿Cuál es el río más largo del mundo?
+BUSCAR: Río | más largo"""
 
 PROMPT_RESPUESTA_BUSQUEDA = (
     "Eres un asistente preciso y directo. Responde SIEMPRE en español. "
@@ -103,8 +94,23 @@ PROMPT_RESPUESTA_CONOCIMIENTO = (
 )
 
 PROMPT_RESPUESTA_DIRECTA = (
-    "Eres un asistente amable y conciso. Responde SIEMPRE en español. "
+    "Eres un asistente local que responde con ayuda de una copia offline de "
+    "Wikipedia (Kiwix). Eres amable y conciso. Responde SIEMPRE en español. "
     "Si te piden datos factuales que no conoces con certeza, dilo."
+)
+
+# Peticiones que NO se resuelven con la enciclopedia: identidad y tareas (código, traducir, redactar)
+_RE_IDENTIDAD = re.compile(
+    r"\b(que eres|quien eres|como te llamas|cual es tu nombre|que puedes hacer|"
+    r"que sabes hacer|para que sirves|en que me puedes ayudar)\b"
+)
+_RE_CODIGO = re.compile(
+    r"\b(escrib\w*|crea\w*|haz|hazme|genera\w*|implementa\w*|programa)\b.{0,60}"
+    r"\b(codigo|script|algoritmo|query|en (python|javascript|java|c\+\+|c#|sql|html|css|bash|rust|go))\b"
+)
+_RE_TAREA = re.compile(
+    r"^\W*(traduce\w*|redacta\w*|corrige\w*|reescribe\w*|parafrasea\w*)\b"
+    r"|\bescrib\w* (un|una) (poema|cuento|correo|carta|mensaje|historia|cancion|discurso|ensayo|email)\b"
 )
 
 _STOPWORDS = set("""
@@ -113,6 +119,8 @@ cuales como cuando donde cuanto cuanta cuantos cuantas por para con sin sobre
 acerca es son fue fueron era eran ser esta estan estaba hay me mi tu su sus lo
 le les se te nos dime dame explica explicame cuentame hablame habla favor
 puedes puede podrias podria quiero quisiera saber sabes conoces
+hola oye buenas buenos dias tardes noches disculpa perdona gracias
+explicarme explicar decirme contarme hablarme
 """.split())
 
 # Palabras que el modelo usa como "etiqueta" del aspecto y que no aparecen en el texto
@@ -142,6 +150,20 @@ def _palabras_clave(texto: str, n: int = 5) -> str:
     utiles = [p for p in re.findall(r"\w+", texto)
               if len(p) > 2 and _normalizar(p) not in _STOPWORDS]
     return " ".join(utiles[:n])
+
+
+def _dividir_consulta(pregunta: str):
+    """Respaldo sin modelo: nombres propios -> tema; el resto de palabras clave -> aspecto.
+
+    '¿En qué año comenzó la Primera Guerra Mundial?' -> ('Primera Guerra Mundial', 'año comenzó')
+    """
+    palabras = re.findall(r"\w+", pregunta)
+    propios = [p for i, p in enumerate(palabras) if i > 0 and (p[0].isupper() or p.isdigit())][:4]
+    claves = _palabras_clave(pregunta, 8).split()
+    if propios:
+        resto = [w for w in claves if w not in propios]
+        return " ".join(propios), " ".join(resto[:3])
+    return " ".join(claves[:5]) or pregunta, ""
 
 
 def _chat(mensajes, **params) -> str:
@@ -189,11 +211,10 @@ def _es_charla_pura(texto: str) -> bool:
             and all(p in _RELLENO_CHARLA for p in palabras))
 
 
-def _es_charla_laxa(texto: str) -> bool:
-    """Valida un DIRECTO del modelo: saludo o mensaje corto que no es pregunta."""
-    return bool(PATRON_CHARLA.search(texto)) or (
-        "?" not in texto and len(texto.split()) <= 5
-    )
+def _es_tarea_directa(texto: str) -> bool:
+    """Identidad del asistente o tarea (código, traducción, redacción): no se busca."""
+    n = _normalizar(texto)
+    return bool(_RE_IDENTIDAD.search(n) or _RE_CODIGO.search(n) or _RE_TAREA.search(n))
 
 
 def _es_seguimiento(pregunta: str) -> bool:
@@ -255,7 +276,7 @@ def _decidir(pregunta: str):
     """Devuelve (accion, tema, aspecto)."""
     if not historial_chat:
         ESTADO["tema"] = None
-    if _es_charla_pura(pregunta):
+    if _es_charla_pura(pregunta) or _es_tarea_directa(pregunta):
         return "directo", None, None
 
     tema_conv = ESTADO["tema"]
@@ -282,12 +303,10 @@ def _decidir(pregunta: str):
         aspecto = aspecto.strip(" []\"'<>")
         if _termino_valido(tema):
             return ("buscar",) + _resolver_seguimiento(pregunta, tema, aspecto)
-    elif PATRON_DIRECTO.search(salida) and _es_charla_laxa(pregunta):
-        return "directo", None, None
 
-    # Formato roto, placeholder o DIRECTO dudoso: búsqueda segura
-    tema, aspecto = _resolver_seguimiento(pregunta, _palabras_clave(pregunta) or pregunta, "")
-    return "buscar", tema, aspecto
+    # Formato roto o placeholder: consulta construida sin el modelo
+    tema, aspecto = _dividir_consulta(pregunta)
+    return ("buscar",) + _resolver_seguimiento(pregunta, tema, aspecto)
 
 
 def _buscar(tema: str, aspecto: str, pregunta: str) -> str:

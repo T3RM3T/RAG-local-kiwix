@@ -8,6 +8,7 @@ import difflib
 import re
 import requests
 import unicodedata
+from urllib.parse import quote
 from html.parser import HTMLParser
 from config import KIWIX_BASE_URL, KIWIX_BOOK_NAME
 
@@ -395,7 +396,7 @@ def sanitizar_busqueda(termino: str) -> str:
     """Limpia el término extraído por el LLM para optimizar la búsqueda en Kiwix."""
     termino = re.sub(r'[^\w\s]', ' ', termino)
     palabras = termino.split()
-    return " ".join(palabras[:5])
+    return " ".join(palabras[:8])   # había 5: "Universidad Nacional Mayor de San Marcos" quedaba sin "Marcos"
 
 
 def _normalizar_titulo_busqueda(texto: str) -> str:
@@ -463,15 +464,14 @@ def _obtener_termino_sugerido(termino: str) -> str:
 
 LIMITES_POR_ARTICULO = [4500, 2500]  # el 1.º (mejor coincidencia) pesa más que el 2.º
 
-# Superlativos y palabras-etiqueta: cambian cómo se busca
-_RE_SUPERLATIVO = re.compile(
-    r"\b(más|mas|mayor|menor|mejor|peor|primer[oa]?s?|último|ultimo|única|unico)\b",
-    re.IGNORECASE,
-)
+# Palabras que el modelo usa como "etiqueta" del aspecto y que no aparecen en el texto
 _ETIQUETAS_FOCO = {
     "biografia", "definicion", "historia", "descripcion", "informacion", "resumen",
     "caracteristicas", "datos", "significado", "tamano",
 }
+
+# Prefijo de URL de los artículos (p. ej. /content/wikipedia/A/), aprendido de los resultados
+_PREFIJO_CONTENIDO = {"v": None}
 
 
 def _foco_para_busqueda(foco: str, n: int = 4) -> str:
@@ -483,26 +483,42 @@ def _foco_para_busqueda(foco: str, n: int = 4) -> str:
 def _patrones_busqueda(query_limpia: str, foco: str, titulo: str, es_titulo: bool) -> list:
     """Orden de intentos.
 
-    - Entidad con artículo propio ("Albert Einstein | premios"): primero el título.
-    - Sin título claro o con superlativo ("país más grande", "Perú | montaña más
-      alta"): primero búsqueda de texto con tema + aspecto, y el título como respaldo.
+    - Entidad con artículo propio ("Sistema solar", "Albert Einstein"): primero el
+      título. Buscar antes por texto con el aspecto ("planeta más grande") traía
+      artículos ruidosos (Eris, Anexo:Islas de Brasil) y empeoró las pruebas.
+    - Sin título claro ("país más grande"): primero texto con tema + aspecto.
     """
     foco_b = _foco_para_busqueda(foco)
-    combinado = " ".join(f"{query_limpia} {foco_b}".split()[:6])
-    superlativo = bool(_RE_SUPERLATIVO.search(f"{query_limpia} {foco}"))
-    if es_titulo and not superlativo:
-        patrones = [titulo, combinado]
-    else:
-        patrones = [combinado, titulo]
+    combinado = " ".join(f"{query_limpia} {foco_b}".split()[:9])
+    patrones = [titulo, combinado] if es_titulo else [combinado, titulo]
     return list(dict.fromkeys(p for p in patrones if p.strip()))
 
 
-def _recuperar(patron: str, consulta: str):
+def _aprender_prefijo(resultados):
+    """Guarda el prefijo más común de las URLs de resultados (para pedir artículos por título)."""
+    if _PREFIJO_CONTENIDO["v"] is not None:
+        return
+    prefijos = [h.rsplit("/", 1)[0] + "/" for h, _ in resultados
+                if h.startswith("/content/") and h.count("/") >= 3]
+    if prefijos:
+        _PREFIJO_CONTENIDO["v"] = max(set(prefijos), key=prefijos.count)
+
+
+def _url_directa(titulo: str):
+    """URL del artículo por su título; kiwix-serve sigue las redirecciones (ADN -> Ácido desoxirribonucleico)."""
+    prefijo = _PREFIJO_CONTENIDO["v"]
+    t = titulo.strip().replace(" ", "_")
+    if not prefijo or not t:
+        return None
+    return prefijo + quote(t[0].upper() + t[1:], safe="_(),.-")
+
+
+def _recuperar(patron: str, consulta: str, directo: bool = False):
     """Busca `patron` y arma el contexto. Devuelve (contexto, None) o (None, mensaje)."""
     res = requests.get(
         f"{KIWIX_BASE_URL}/search",
         params={"books.name": KIWIX_BOOK_NAME, "pattern": patron, "userlang": "es"},
-        timeout=4,
+        timeout=10,
     )
     if res.status_code != 200:
         return None, f"ERROR: Kiwix respondió con código HTTP {res.status_code}"
@@ -511,20 +527,25 @@ def _recuperar(patron: str, consulta: str):
     extractor_enlaces = _ExtractorEnlacesBusqueda()
     extractor_enlaces.feed(res.text)
     resultados = [(h.split("#")[0], t) for h, t in extractor_enlaces.enlaces]
-    if not resultados:
-        return None, "No se encontraron artículos específicos en los resultados de búsqueda local."
+    _aprender_prefijo(resultados)
 
     titulo_buscado = _normalizar_titulo_busqueda(patron)
     exacta = next((h for h, t in resultados if _normalizar_titulo_busqueda(t) == titulo_buscado), None)
-    enlaces = ([exacta] if exacta else []) + [h for h, _ in resultados if h != exacta]
-    enlaces = list(dict.fromkeys(enlaces))[:4]  # candidatos extra por si alguno es desambiguación
+    # Sin coincidencia exacta, se prueba el artículo por título: cubre siglas y
+    # redirecciones ("ADN") que la búsqueda de texto no pone primero.
+    directa = _url_directa(patron) if (directo and not exacta) else None
+    enlaces = ([exacta] if exacta else []) + ([directa] if directa else []) \
+        + [h for h, _ in resultados if h != exacta]
+    enlaces = list(dict.fromkeys(enlaces))[:5]  # candidatos extra por si alguno falla o es desambiguación
+    if not enlaces:
+        return None, "No se encontraron artículos específicos en los resultados de búsqueda local."
 
-    partes, fuentes = [], []
+    partes, fuentes, vistos = [], [], set()
     for enlace in enlaces:
         if len(partes) >= len(LIMITES_POR_ARTICULO):
             break
         url = f"{KIWIX_BASE_URL}{enlace}"
-        r = requests.get(url, timeout=4)
+        r = requests.get(url, timeout=8)
         if r.status_code != 200:
             continue
         r.encoding = "utf-8"
@@ -541,6 +562,9 @@ def _recuperar(patron: str, consulta: str):
         if not cuerpo:
             continue
         titulo = ex.titulo or enlace
+        if titulo in vistos:   # el artículo directo y un resultado pueden ser el mismo
+            continue
+        vistos.add(titulo)
         partes.append(_limitar_articulo(f"### {titulo}\nFuente: {url}\n\n{cuerpo}", limite + 200))
         fuentes.append(url)
 
@@ -557,7 +581,7 @@ def ejecutar_recuperacion_kiwix(query: str, foco: str = "") -> str:
     mensaje = "No se encontraron artículos específicos en los resultados de búsqueda local."
     try:
         for patron in _patrones_busqueda(query_limpia, foco, titulo, es_titulo):
-            contexto, falla = _recuperar(patron, consulta)
+            contexto, falla = _recuperar(patron, consulta, directo=patron in (titulo, query_limpia))
             if contexto:
                 return contexto
             mensaje = falla
